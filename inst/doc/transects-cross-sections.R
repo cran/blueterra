@@ -25,7 +25,10 @@ transects <- make_transects(
   bathy = prepared
 )
 
-transects[, c("transect_id", "angle_deg", "angle_source", "mean_aspect_deg")]
+transects[, c(
+  "transect_id", "angle_deg", "angle_source", "mean_aspect_deg",
+  "orientation_resultant_length"
+)]
 
 ## ----automatic-map, eval=requireNamespace("ggplot2", quietly = TRUE), fig.alt="Automatically oriented transects over hillshaded bathymetry."----
 plot_transects(

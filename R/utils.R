@@ -68,6 +68,15 @@ combine_rasters <- function(layers) {
   out
 }
 
+# Evaluate `code` with a temporary seed so the caller's random-number state
+# is left as it was. With `seed = NULL`, `code` uses the current state.
+with_optional_seed <- function(seed, code) {
+  if (is.null(seed)) {
+    return(code)
+  }
+  withr::with_seed(seed, code)
+}
+
 first_layer <- function(x) {
   x <- as_bathy(x, check = TRUE)
   if (terra::nlyr(x) > 1) {
@@ -267,8 +276,9 @@ infer_profile_value_col <- function(
     "distance", "normalized_distance", "x", "y", "ID", "id", "cell",
     "row", "col", "zone_id", "corridor_id", "transect_id", "site_id",
     "width_m", "height_m", "angle_deg", "angle_source", "mean_aspect_deg",
-    "n_orientation_cells", "orientation_weight", "offset", "feature_type",
-    "contour_value", "depth_label"
+    "n_orientation_cells", "orientation_resultant_length", "orientation_weight",
+    "offset", "feature_type", "contour_value", "depth_label",
+    "buffer_distance", "nominal_corridor_width", "overlap_policy"
   )
   exclude <- unique(c(default_exclude, exclude))
   candidates <- setdiff(numeric_cols, exclude)

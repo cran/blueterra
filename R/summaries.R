@@ -10,8 +10,10 @@
 #' @param fun Summary functions. Supported values are `"mean"`, `"sd"`,
 #'   `"min"`, `"max"`, `"median"`, `"sum"`, and `"count"`.
 #' @param na.rm Logical. Remove missing values before summarizing.
-#' @param exact Logical. If `TRUE`, use `exactextractr` for extraction. The
-#'   optional package must be installed.
+#' @param exact Logical. If `TRUE`, use `exactextractr` for exact
+#'   raster-polygon intersections and coverage-fraction-weighted summaries. The
+#'   optional package must be installed. Weighted `count` is an effective cell
+#'   count and weighted `sum` is a coverage-fraction-weighted cell-value sum.
 #' @param ... Additional arguments passed to extraction functions.
 #'
 #' @return A tibble with zone identifiers, zone attributes, and wide summary
@@ -20,7 +22,11 @@
 #' @details
 #' `summarize_terrain()` does not assume specific zones, depth ranges, or
 #' ecological labels. For distance-sensitive summaries, use zones and rasters in
-#' a projected CRS.
+#' a projected CRS. With `exact = TRUE`, positive `coverage_fraction` values
+#' weight means, population standard deviations, sums, counts, and medians.
+#' Minimum and maximum are evaluated over intersected cells with positive
+#' coverage. The resulting exact mean is area-weighted when raster cells have
+#' equal area in the working CRS.
 #'
 #' @examples
 #' bathy <- read_bathy(blueterra_example("bathy"))
@@ -49,8 +55,7 @@ summarize_terrain <- function(
     z <- terra::project(z, terra::crs(r))
   }
   values <- terra::extract(r, z, ID = TRUE, ...)
-  attrs <- as.data.frame(z)
-  attrs$zone_id <- seq_len(nrow(attrs))
+  attrs <- zone_attributes(z)
   pieces <- split(values, values$ID)
   rows <- lapply(seq_along(pieces), function(id) {
     vals <- pieces[[id]]
@@ -67,26 +72,85 @@ summarize_terrain_exact <- function(r, zones, fun, na.rm, ...) {
     zsf <- sf::st_transform(zsf, terra::crs(r))
   }
   extracted <- exactextractr::exact_extract(r, zsf, progress = FALSE, ...)
-  attrs <- sf::st_drop_geometry(zsf)
-  attrs$zone_id <- seq_len(nrow(attrs))
+  attrs <- zone_attributes(zsf)
   rows <- lapply(seq_along(extracted), function(id) {
     vals <- extracted[[id]]
-    summarize_zone_values(vals, id = id, attrs = attrs, fun = fun, na.rm = na.rm)
+    # exactextractr names a single extracted layer "value" regardless of the
+    # SpatRaster layer name. Restore the user-visible metric name before
+    # constructing wide summary columns.
+    if (terra::nlyr(r) == 1L && "value" %in% names(vals) && !names(r)[[1]] %in% names(vals)) {
+      names(vals)[names(vals) == "value"] <- names(r)[[1]]
+    }
+    summarize_zone_values(
+      vals, id = id, attrs = attrs, fun = fun, na.rm = na.rm,
+      weights = vals$coverage_fraction
+    )
   })
   tibble::as_tibble(do.call(rbind, rows))
 }
 
-summarize_zone_values <- function(vals, id, attrs, fun, na.rm) {
+zone_attributes <- function(zones) {
+  attrs <- if (inherits(zones, "sf")) sf::st_drop_geometry(zones) else as.data.frame(zones)
+  if (nrow(attrs) != nrow(zones)) {
+    attrs <- data.frame(row.names = seq_len(nrow(zones)))
+  }
+  attrs$zone_id <- seq_len(nrow(zones))
+  attrs
+}
+
+summarize_zone_values <- function(vals, id, attrs, fun, na.rm, weights = NULL) {
   metric_cols <- intersect(names(vals), names(vals)[vapply(vals, is.numeric, logical(1))])
   metric_cols <- setdiff(metric_cols, c("ID", "coverage_fraction"))
   attr_row <- attrs[attrs$zone_id == id, , drop = FALSE]
   out <- as.list(attr_row[1, , drop = FALSE])
   for (metric in metric_cols) {
     for (f in fun) {
-      out[[paste(metric, f, sep = "_")]] <- apply_summary_fun(vals[[metric]], f, na.rm = na.rm)
+      out[[paste(metric, f, sep = "_")]] <- if (is.null(weights)) {
+        apply_summary_fun(vals[[metric]], f, na.rm = na.rm)
+      } else {
+        apply_weighted_summary_fun(vals[[metric]], weights, f, na.rm = na.rm)
+      }
     }
   }
   as.data.frame(out, check.names = FALSE)
+}
+
+apply_weighted_summary_fun <- function(x, weights, fun, na.rm = TRUE) {
+  x <- as.numeric(x)
+  weights <- as.numeric(weights)
+  if (length(x) != length(weights)) {
+    bt_abort("Exact-summary values and coverage fractions must have the same length.")
+  }
+  valid_weight <- is.finite(weights) & weights > 0
+  if (!isTRUE(na.rm) && any(is.na(x[valid_weight]))) {
+    return(NA_real_)
+  }
+  keep <- valid_weight & is.finite(x)
+  x <- x[keep]
+  weights <- weights[keep]
+  if (length(x) == 0L || sum(weights) <= 0) {
+    return(NA_real_)
+  }
+  total_weight <- sum(weights)
+  weighted_mean <- sum(weights * x) / total_weight
+  switch(
+    fun,
+    mean = weighted_mean,
+    sd = sqrt(sum(weights * (x - weighted_mean)^2) / total_weight),
+    min = min(x),
+    max = max(x),
+    median = weighted_median(x, weights),
+    sum = sum(weights * x),
+    count = total_weight,
+    bt_abort("Unknown weighted summary function.")
+  )
+}
+
+weighted_median <- function(x, weights) {
+  order_index <- order(x)
+  x <- x[order_index]
+  weights <- weights[order_index]
+  x[[which(cumsum(weights) >= sum(weights) / 2)[[1]]]]
 }
 
 #' @rdname summarize_terrain
@@ -118,10 +182,14 @@ summarize_terrain_by_zone <- function(
 #' @param bathy A bathymetric or elevation raster.
 #' @param metrics Optional metric raster stack. If `NULL`, `bathy` is summarized.
 #' @param breaks Numeric band breaks.
-#' @param positive_depth Optional logical. If `TRUE`, bands are applied to
-#'   absolute depth. If `FALSE` or `NULL`, bands are applied to stored values.
+#' @param positive_depth Optional logical. If `TRUE`, `breaks` are positive
+#'   depths and bands are applied to each cell's positive depth. If `FALSE` or
+#'   `NULL`, bands are applied to stored values.
 #' @param fun Summary functions.
 #' @param na.rm Logical. Remove missing values.
+#' @param input_convention Optional sign convention of `bathy`, used when
+#'   `positive_depth = TRUE`: `"elevation"` or `"depth"`. Only needed when the
+#'   raster has both negative and positive values; see [set_depth_positive()].
 #'
 #' @return A tibble with one row per depth band and metric.
 #'
@@ -142,7 +210,8 @@ summarize_depth_bands <- function(
     breaks,
     positive_depth = NULL,
     fun = c("mean", "sd", "min", "max", "median"),
-    na.rm = TRUE
+    na.rm = TRUE,
+    input_convention = NULL
 ) {
   b <- first_layer(bathy)
   m <- if (is.null(metrics)) b else as_bathy(metrics, check = FALSE)
@@ -154,7 +223,10 @@ summarize_depth_bands <- function(
   if (length(breaks) < 2 || any(!is.finite(breaks))) {
     bt_abort("`breaks` must contain at least two finite numeric values.")
   }
-  depth_values <- terra::values(if (isTRUE(positive_depth)) abs(b) else b, mat = FALSE)
+  depth_values <- terra::values(
+    if (isTRUE(positive_depth)) as_positive_depth(b, input_convention) else b,
+    mat = FALSE
+  )
   band <- cut(depth_values, breaks = breaks, include.lowest = TRUE, right = FALSE)
   vals <- terra::values(m, mat = TRUE)
   fun <- safe_summary_funs(fun)
@@ -216,7 +288,8 @@ extract_terrain_points <- function(metrics, points, method = "bilinear", ...) {
 #' @param method Sampling method, `"random"` or `"regular"`.
 #' @param na.rm Logical. Omit rows with missing values.
 #' @param xy Logical. Include cell coordinates.
-#' @param seed Optional random seed used before sampling.
+#' @param seed Optional random seed used for this call only; the session's
+#'   random-number state is left unchanged.
 #'
 #' @return A tibble of sampled cell values.
 #'
@@ -240,16 +313,13 @@ sample_terrain_cells <- function(
   if (!is.numeric(size) || length(size) != 1 || size <= 0) {
     bt_abort("`size` must be one positive numeric value.")
   }
-  if (!is.null(seed)) {
-    set.seed(seed)
-  }
-  out <- terra::spatSample(
+  out <- with_optional_seed(seed, terra::spatSample(
     r,
     size = as.integer(size),
     method = method,
     na.rm = na.rm,
     xy = xy,
     as.df = TRUE
-  )
+  ))
   tibble::as_tibble(out)
 }

@@ -39,8 +39,9 @@
 #' components, and converted to the mathematical line angle used for transect
 #' generation. For example, a south-facing mean aspect near 180 degrees yields a
 #' transect angle near 90 degrees, producing north-south transects in projected
-#' coordinates. The estimated angle and source metadata are stored on the output
-#' lines so the orientation can be inspected.
+#' coordinates. The estimated angle, source metadata, and circular resultant
+#' length are stored on the output lines. Resultant lengths near zero indicate
+#' weakly concentrated aspects and an unstable mean direction.
 #'
 #' @examples
 #' zones <- terra::vect(blueterra_example("zones"))
@@ -139,7 +140,8 @@ resolve_transect_orientation <- function(
       angle_source = "manual",
       mean_aspect_deg = NA_real_,
       orientation_weight = NA_character_,
-      n_orientation_cells = NA_integer_
+      n_orientation_cells = NA_integer_,
+      orientation_resultant_length = NA_real_
     ))
   }
 
@@ -156,7 +158,8 @@ resolve_transect_orientation <- function(
       angle_source = "surface",
       mean_aspect_deg = estimated$bearing_deg[[1]],
       orientation_weight = orientation_weight,
-      n_orientation_cells = estimated$n_orientation_cells[[1]]
+      n_orientation_cells = estimated$n_orientation_cells[[1]],
+      orientation_resultant_length = estimated$orientation_resultant_length[[1]]
     ))
   }
 
@@ -166,7 +169,8 @@ resolve_transect_orientation <- function(
       angle_source = "bbox",
       mean_aspect_deg = NA_real_,
       orientation_weight = NA_character_,
-      n_orientation_cells = NA_integer_
+      n_orientation_cells = NA_integer_,
+      orientation_resultant_length = NA_real_
     ))
   }
 
@@ -179,7 +183,8 @@ resolve_transect_orientation <- function(
     angle_source = "fallback",
     mean_aspect_deg = NA_real_,
     orientation_weight = NA_character_,
-    n_orientation_cells = NA_integer_
+    n_orientation_cells = NA_integer_,
+    orientation_resultant_length = NA_real_
   )
 }
 
@@ -229,6 +234,7 @@ transects_for_zone <- function(zone, spacing, angle, length, zone_id, orientatio
       clipped$mean_aspect_deg <- orientation_info$mean_aspect_deg
       clipped$orientation_weight <- orientation_info$orientation_weight
       clipped$n_orientation_cells <- orientation_info$n_orientation_cells
+      clipped$orientation_resultant_length <- orientation_info$orientation_resultant_length
       pieces[[j]] <- clipped
     }
   }
@@ -330,8 +336,9 @@ estimate_surface_orientation <- function(
     mean_east <- mean(eastness[keep])
   }
 
+  orientation_resultant_length <- sqrt(mean_north^2 + mean_east^2)
   if (!is.finite(mean_north) || !is.finite(mean_east) ||
-      sqrt(mean_north^2 + mean_east^2) < .Machine$double.eps) {
+      orientation_resultant_length < .Machine$double.eps) {
     bt_abort("Mean aspect components cancel out; surface orientation is ambiguous.")
   }
 
@@ -352,7 +359,8 @@ estimate_surface_orientation <- function(
     transect_angle_deg = transect_angle_deg,
     orientation_weight = orientation_weight,
     min_slope = min_slope,
-    n_orientation_cells = sum(keep)
+    n_orientation_cells = sum(keep),
+    orientation_resultant_length = orientation_resultant_length
   )
 }
 
@@ -375,7 +383,14 @@ estimate_surface_orientation <- function(
 #'
 #' @details
 #' If `spacing` and `n` are both `NULL`, twenty points are sampled per transect.
-#' Distances are measured from the first line vertex and are in map units.
+#' Distances are measured along the line from its first vertex and are in map
+#' units; sample points follow the line's vertices, so bent lines are sampled
+#' along their path rather than along the chord between their ends.
+#'
+#' A transect clipped by a concave zone can have several parts. Distances then
+#' include the gaps between parts, points that fall in a gap are dropped, and
+#' the `part` column records which part each sample lies on, so no sample is
+#' taken outside the zone.
 #' Transect attribute columns, including orientation metadata created by
 #' [make_transects()], are preserved in the sampled table.
 #'
@@ -418,43 +433,92 @@ sample_transects <- function(
 }
 
 sample_one_transect <- function(line, r, spacing, n, method) {
-  coords <- as.data.frame(terra::geom(line))
-  coords <- coords[is.finite(coords$x) & is.finite(coords$y), c("x", "y")]
-  coords <- unique(coords)
-  if (nrow(coords) < 2) {
+  parts <- transect_parts(line)
+  if (!length(parts)) {
     return(tibble::tibble())
   }
-  p1 <- as.numeric(coords[1, ])
-  p2 <- as.numeric(coords[nrow(coords), ])
-  line_len <- sqrt(sum((p2 - p1)^2))
-  if (!is.finite(line_len) || line_len <= 0) {
-    return(tibble::tibble())
-  }
+  part_start <- vapply(parts, function(p) p$start, numeric(1))
+  part_end <- vapply(parts, function(p) p$end, numeric(1))
+  line_len <- max(part_end)
   if (is.null(n)) {
     n <- if (is.null(spacing)) 20 else floor(line_len / spacing) + 1
   }
   n <- max(2, as.integer(n))
   distance <- seq(0, line_len, length.out = n)
-  frac <- distance / line_len
-  xy <- cbind(
-    x = p1[1] + frac * (p2[1] - p1[1]),
-    y = p1[2] + frac * (p2[2] - p1[2])
-  )
+  # Points in gaps between parts (outside a clipping polygon) are dropped.
+  tol <- line_len * 1e-9
+  part_id <- vapply(distance, function(d) {
+    hit <- which(d >= part_start - tol & d <= part_end + tol)
+    if (length(hit)) hit[[1]] else NA_integer_
+  }, integer(1))
+  keep <- !is.na(part_id)
+  if (!any(keep)) {
+    return(tibble::tibble())
+  }
+  distance <- distance[keep]
+  part_id <- part_id[keep]
+  xy <- t(vapply(seq_along(distance), function(i) {
+    p <- parts[[part_id[i]]]
+    local <- min(max(distance[i] - p$start, 0), p$length)
+    c(
+      x = stats::approx(p$cumulative, p$coords[, "x"], xout = local, ties = "ordered")$y,
+      y = stats::approx(p$cumulative, p$coords[, "y"], xout = local, ties = "ordered")$y
+    )
+  }, numeric(2)))
   pts <- terra::vect(xy, type = "points", crs = terra::crs(r))
   vals <- terra::extract(r, pts, method = method, ID = FALSE)
   attrs <- as.data.frame(line)
   if (!"transect_id" %in% names(attrs)) {
     attrs$transect_id <- seq_len(nrow(attrs))
   }
-  attrs <- attrs[rep(1, n), , drop = FALSE]
+  attrs <- attrs[rep(1, length(distance)), , drop = FALSE]
   row.names(attrs) <- NULL
   tibble::as_tibble(cbind(
     attrs,
+    part = part_id,
     distance = distance,
     x = xy[, "x"],
     y = xy[, "y"],
     vals
   ))
+}
+
+# Split a line feature into its parts, each with vertex coordinates, cumulative
+# along-part distance, and start/end distance along the whole line. A gap
+# between consecutive parts counts as the straight distance between them, so
+# distances stay measured from the first vertex.
+transect_parts <- function(line) {
+  g <- as.data.frame(terra::geom(line))
+  g <- g[is.finite(g$x) & is.finite(g$y), , drop = FALSE]
+  out <- list()
+  offset <- 0
+  previous_end <- NULL
+  for (part in unique(g$part)) {
+    coords <- as.matrix(g[g$part == part, c("x", "y"), drop = FALSE])
+    step <- c(TRUE, rowSums(abs(diff(coords))) > 0)
+    coords <- coords[step, , drop = FALSE]
+    if (nrow(coords) < 2) {
+      next
+    }
+    seg <- sqrt(rowSums(diff(coords)^2))
+    part_len <- sum(seg)
+    if (!is.finite(part_len) || part_len <= 0) {
+      next
+    }
+    if (!is.null(previous_end)) {
+      offset <- offset + sqrt(sum((coords[1, ] - previous_end)^2))
+    }
+    out[[length(out) + 1L]] <- list(
+      coords = coords,
+      cumulative = c(0, cumsum(seg)),
+      length = part_len,
+      start = offset,
+      end = offset + part_len
+    )
+    offset <- offset + part_len
+    previous_end <- coords[nrow(coords), ]
+  }
+  out
 }
 
 #' @rdname sample_transects

@@ -69,7 +69,10 @@ transects <- make_transects(hitw_rect, spacing = 75, bathy = prepared)
 cross_sections <- sample_transects(transects, prepared, n = 12)
 
 orientation
-unique(as.data.frame(transects)[, c("angle_deg", "angle_source", "mean_aspect_deg")])
+unique(as.data.frame(transects)[, c(
+  "angle_deg", "angle_source", "mean_aspect_deg",
+  "orientation_resultant_length"
+)])
 head(cross_sections[, c("transect_id", "distance", "bathy_m")])
 
 ## ----transect-map, eval=requireNamespace("ggplot2", quietly = TRUE), fig.alt="Terrain-oriented transects over hillshaded bathymetry."----
@@ -131,7 +134,10 @@ plot_depth_profile(
 isobaths <- extract_isobaths(prepared, depths = c(-50, -80, -120))
 corridors <- make_isobath_corridors(prepared, depths = c(-50, -80, -120), width = 5)
 
-corridors[, c("contour_value", "depth_label", "corridor_id")]
+corridors[, c(
+  "contour_value", "depth_label", "corridor_id", "buffer_distance",
+  "nominal_corridor_width", "overlap_policy"
+)]
 summarize_isobath_terrain(terrain, corridors)[, c("contour_value", "slope_deg_mean", "bpi_3x3_mean")]
 
 ## ----corridor-map, eval=requireNamespace("ggplot2", quietly = TRUE), fig.alt="Isobath corridors over hillshaded bathymetry with source isobaths in black."----
@@ -141,7 +147,7 @@ plot_isobath_corridors(
   isobaths = isobaths,
   background_contours = FALSE,
   title = "Isobath Corridors and Source Isobaths",
-  subtitle = "Corridors use a 5 m buffer around each source isobath"
+  subtitle = "5 m is the one-sided buffer distance (10 m nominal full width)"
 )
 
 ## ----model-ready--------------------------------------------------------------

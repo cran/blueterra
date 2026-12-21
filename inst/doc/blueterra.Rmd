@@ -28,7 +28,7 @@ Hole-in-the-Wall, El Hoyo, and a broader slope clip along the southwest Puerto
 Rico shelf margin near La Parguera, Puerto Rico. The files are compact, but
 they retain real relief, depth gradients, slope breaks, and sampling geometry.
 
-## Read Example Data
+## Read example data
 
 ```{r read}
 hitw <- read_bathy(blueterra_example("hitw"))
@@ -47,7 +47,7 @@ rectangles[, c("site_id", "site_name", "feature_type")]
 extent, and CRS. These fields affect slope, focal-window metrics, buffers, and
 distance along transects.
 
-## Prepare the Bathymetry
+## Prepare the bathymetry
 
 The example rasters store bathymetry as negative elevation. `prepare_bathy()`
 preserves that convention unless a conversion is requested explicitly.
@@ -79,7 +79,7 @@ Hillshade is used here as visual relief. It helps the reader see escarpments
 and local relief, but it is not a predictor unless the analyst explicitly
 derives and includes it.
 
-## Derive Metrics and Process Groups
+## Derive metrics and process groups
 
 Terrain metrics describe different aspects of the same bathymetric surface.
 Slope and aspect describe local orientation; northness and eastness convert
@@ -109,7 +109,7 @@ Process groups keep related derivatives together. They are interpretation
 categories for terrain form, not direct measurements of currents, sediment
 transport, habitat condition, or ecological response.
 
-## Summarize Sampling Rectangles
+## Summarize sampling rectangles
 
 Sampling rectangles provide a compact example of zone-based extraction. Each
 polygon is treated as a spatial sampling frame, and summary statistics are
@@ -125,7 +125,13 @@ zone_summary <- summarize_terrain(
 zone_summary[, c("site_id", "site_name", "slope_deg_mean", "bpi_3x3_mean")]
 ```
 
-## Transects and Cross-Sections
+Set `exact = TRUE` for boundary-sensitive polygon summaries when the optional
+`exactextractr` dependency is available. Exact raster--polygon intersections
+then supply coverage fractions used to weight means, population standard
+deviations, medians, sums, and effective cell counts; minima and maxima use
+positively intersected cells.
+
+## Transects and cross-sections
 
 Transects convert the raster surface into profiles. When `bathy` is supplied,
 `make_transects()` can estimate a terrain-oriented line angle from local aspect
@@ -137,9 +143,18 @@ transects <- make_transects(hitw_rect, spacing = 75, bathy = prepared)
 cross_sections <- sample_transects(transects, prepared, n = 12)
 
 orientation
-unique(as.data.frame(transects)[, c("angle_deg", "angle_source", "mean_aspect_deg")])
+unique(as.data.frame(transects)[, c(
+  "angle_deg", "angle_source", "mean_aspect_deg",
+  "orientation_resultant_length"
+)])
 head(cross_sections[, c("transect_id", "distance", "bathy_m")])
 ```
+
+Automatic orientation metadata include `orientation_resultant_length`. Values
+near one indicate a concentrated aspect direction; values near zero signal
+cancelling aspect vectors and an unreliable mean angle. In that case, use a
+manual or bounding-box orientation rather than overinterpreting the automatic
+direction.
 
 ```{r transect-map, eval=requireNamespace("ggplot2", quietly = TRUE), fig.alt="Terrain-oriented transects over hillshaded bathymetry."}
 plot_transects(
@@ -213,17 +228,21 @@ plot_depth_profile(
 )
 ```
 
-## Isobath Corridors
+## Isobath corridors
 
 Isobath corridors summarize terrain along depth horizons. The source isobaths
 are shown in black so the reader can see which contour each corridor buffers.
-Corridors use a 5 m buffer around each source isobath.
+Here `width = 5` is a one-sided buffer distance, producing a nominal 10 m
+full-width corridor.
 
 ```{r isobaths}
 isobaths <- extract_isobaths(prepared, depths = c(-50, -80, -120))
 corridors <- make_isobath_corridors(prepared, depths = c(-50, -80, -120), width = 5)
 
-corridors[, c("contour_value", "depth_label", "corridor_id")]
+corridors[, c(
+  "contour_value", "depth_label", "corridor_id", "buffer_distance",
+  "nominal_corridor_width", "overlap_policy"
+)]
 summarize_isobath_terrain(terrain, corridors)[, c("contour_value", "slope_deg_mean", "bpi_3x3_mean")]
 ```
 
@@ -234,11 +253,15 @@ plot_isobath_corridors(
   isobaths = isobaths,
   background_contours = FALSE,
   title = "Isobath Corridors and Source Isobaths",
-  subtitle = "Corridors use a 5 m buffer around each source isobath"
+  subtitle = "5 m is the one-sided buffer distance (10 m nominal full width)"
 )
 ```
 
-## PCA and Model-Ready Tables
+Corridors are independent buffers and may overlap. A cell in an overlap can be
+included in more than one corridor summary, so corridor summaries are not
+mutually exclusive or additive.
+
+## PCA and model-ready tables
 
 Cell samples and extracted summaries can be sent directly into exploratory
 models. PCA is useful for checking whether terrain metrics form separable
@@ -294,7 +317,7 @@ head(model_matrix)
 terrain_correlation(comparison[, c("slope_deg", "tri", "bpi_3x3", "curvature")])
 ```
 
-## Custom Metrics
+## Custom metrics
 
 Project-specific metrics can be added when they share the same grid geometry
 as the terrain stack. The expression below combines local gradient and relief

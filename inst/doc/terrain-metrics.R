@@ -59,6 +59,8 @@ plot_metric(
 ## ----bpi----------------------------------------------------------------------
 fine_bpi <- derive_bpi(prepared, window = 3)
 broad_bpi <- derive_bpi(prepared, window = 11)
+annular_bpi <- derive_bpi(prepared, inner_radius = 8, outer_radius = 24)
+normalized_bpi <- derive_bpi(prepared, window = 3, normalize = TRUE)
 tpi <- derive_tpi(prepared)
 multi_bpi <- derive_multiscale_bpi(prepared, windows = c(3, 7, 11))
 
